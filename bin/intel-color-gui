@@ -148,6 +148,7 @@ class Window(Gtk.ApplicationWindow):
 
         row = Gtk.Box(spacing=6)
         self.install_btn = Gtk.Button()
+        self.install_btn.set_no_show_all(True)
         self.install_btn.connect("clicked", self._on_install)
         self.restart_btn = Gtk.Button(label="Cinnamon'u yenile")
         self.restart_btn.set_tooltip_text(
@@ -273,7 +274,10 @@ class Window(Gtk.ApplicationWindow):
         GLib.timeout_add(400, self.refresh)
 
     def _on_install(self, _btn):
-        installed = paths.install_source() == "kullanici"
+        source = paths.install_source()
+        if source == "paket":
+            return
+        installed = source == "kullanici"
         if installed and not self._confirm(
                 "Kalıcı kurulum kaldırılsın mı?",
                 "Efekt sökülür, eklenti ve menü girdisi kaldırılır. "
@@ -345,6 +349,7 @@ class Window(Gtk.ApplicationWindow):
 
         if source == "kullanici":
             self.install_btn.set_label("Kalıcı kurulumu kaldır")
+            self.install_btn.set_sensitive(True)
             self.install_btn.show()
         elif source == "yok":
             self.install_btn.set_label("Kalıcı kur")

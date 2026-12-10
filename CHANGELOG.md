@@ -1,5 +1,9 @@
 # Değişiklik günlüğü
 
+## 1.0.1
+
+- Arayüzde `apt` kurulumunda boş düğme görünmesine yol açan GTK `show_all()` hatası düzeltildi
+
 ## 1.0.0
 
 - Cinnamon derleyicisinde çalışan GLSL doygunluk (vibrance) efekti

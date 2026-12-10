@@ -2,7 +2,7 @@
   "uuid": "intel-color@yexsea",
   "name": "Intel Color for Mint",
   "description": "Masaustu geneli doygunluk (vibrance). Intel Arc Control'un doygunluk ayarinin Cinnamon karsiligi; ayarlar intel-color arayuzunden yapilir.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "cinnamon-version": [
     "6.0",
     "6.2",
