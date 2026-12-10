@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Intel Color for Mint — GTK arayuzu (renk ayari + kalici kurulum yonetimi)."""
+from __future__ import annotations
+
+import pathlib
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+for _candidate in (ROOT / "lib",                              # depo agaci
+                   ROOT / "lib" / "intel-color-for-mint",    # <prefix>/lib/...
+                   pathlib.Path("/usr/lib/intel-color-for-mint")):
+    if (_candidate / "intelcolor").is_dir():
+        sys.path.insert(0, str(_candidate))
+        break
+
+from intelcolor import config, extension, paths, session  # noqa: E402
+
+PRESETS = [("Hafif", 1.5, 1.0), ("Canlı", 2.2, 1.0),
+           ("Patlak", 2.8, 1.0), ("Tavan", 4.0, 1.0), ("Düz", 2.0, 0.0)]
+
+CSS = b"""
+.ic-value   { font-family: monospace; font-size: 110%; }
+.ic-hint    { font-size: 90%; opacity: 0.7; }
+.ic-section { font-weight: bold; }
+.ic-ok      { color: #27853f; }
+.ic-warn    { color: #b06000; }
+.ic-error   { color: #c0392b; }
+"""
+
+
+def accel_label(accel: str) -> str:
+    """'<Super>g' -> 'Super+G'"""
+    if not accel:
+        return "yok"
+    try:
+        parsed = Gtk.accelerator_parse(accel)
+        keyval, mods = (parsed[1], parsed[2]) if len(parsed) == 3 else parsed
+        if keyval:
+            return Gtk.accelerator_get_label(keyval, mods)
+    except Exception:
+        pass
+    return accel
+
+
+class HotkeyDialog(Gtk.Dialog):
+    """Bir sonraki tus bilesimini yakalar."""
+
+    def __init__(self, parent):
+        super().__init__(title="Kısayol ata", transient_for=parent, modal=True)
+        self.accel = None
+        self.set_default_size(340, 0)
+        box = self.get_content_area()
+        box.set_spacing(10)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+        label = Gtk.Label(label="Yeni kısayola bas.", xalign=0.5)
+        hint = Gtk.Label(label="Esc iptal eder, Backspace kısayolu kaldırır.", xalign=0.5)
+        hint.get_style_context().add_class("ic-hint")
+        box.pack_start(label, False, False, 0)
+        box.pack_start(hint, False, False, 0)
+        self.connect("key-press-event", self._on_key)
+        self.show_all()
+
+    def _on_key(self, _w, event):
+        mods = event.state & Gtk.accelerator_get_default_mod_mask()
+        key = event.keyval
+        if key == Gdk.KEY_Escape and not mods:
+            self.response(Gtk.ResponseType.CANCEL)
+            return True
+        if key == Gdk.KEY_BackSpace and not mods:
+            self.accel = ""
+            self.response(Gtk.ResponseType.OK)
+            return True
+        if key in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R, Gdk.KEY_Control_L, Gdk.KEY_Control_R,
+                   Gdk.KEY_Alt_L, Gdk.KEY_Alt_R, Gdk.KEY_Super_L, Gdk.KEY_Super_R,
+                   Gdk.KEY_Meta_L, Gdk.KEY_Meta_R, Gdk.KEY_ISO_Level3_Shift):
+            return True
+        if Gtk.accelerator_valid(key, mods):
+            self.accel = Gtk.accelerator_name(key, mods)
+            self.response(Gtk.ResponseType.OK)
+        return True
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app, title="Intel Color for Mint")
+        self.set_resizable(False)
+        self._pending = 0
+        self._loading = True
+        cfg = config.load()
+
+        header = Gtk.HeaderBar(show_close_button=True, title="Intel Color for Mint")
+        self.switch = Gtk.Switch(valign=Gtk.Align.CENTER, active=cfg["enabled"])
+        self.switch.set_tooltip_text("Efekti aç / kapat")
+        self.switch.connect("notify::active", self._on_change)
+        header.pack_end(self.switch)
+        self.set_titlebar(header)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      margin_top=16, margin_bottom=16, margin_start=18, margin_end=18)
+        self.add(box)
+
+        # ---------------- renk ----------------
+        self.sat = self._slider(box, "Doygunluk", 1.0, 5.0, 0.05, cfg["saturation"],
+                                [1, 2, 3, 4, 5],
+                                "1.00 = kapalı. Soluk renkler bu oranda açılır.")
+        self.guard = self._slider(box, "Video koruması", 0.0, 1.0, 0.05, cfg["guard"],
+                                  [0, 0.5, 1],
+                                  "1 = zaten doygun içeriğe (video, fotoğraf) dokunmaz. "
+                                  "0 = her piksele aynı oranda uygular.")
+
+        presets = Gtk.Box(spacing=6, homogeneous=True)
+        for label, sat, guard in PRESETS:
+            btn = Gtk.Button(label=label)
+            btn.connect("clicked", self._on_preset, sat, guard)
+            presets.pack_start(btn, True, True, 0)
+        box.pack_start(presets, False, False, 0)
+
+        box.pack_start(Gtk.Separator(margin_top=6), False, False, 0)
+
+        # ---------------- kalicilik ----------------
+        title = Gtk.Label(label="Kalıcılık", xalign=0)
+        title.get_style_context().add_class("ic-section")
+        box.pack_start(title, False, False, 0)
+
+        self.state_label = Gtk.Label(xalign=0, wrap=True)
+        box.pack_start(self.state_label, False, False, 0)
+        self.detail_label = Gtk.Label(xalign=0, wrap=True)
+        self.detail_label.get_style_context().add_class("ic-hint")
+        box.pack_start(self.detail_label, False, False, 0)
+
+        boot_row = Gtk.Box(spacing=8)
+        boot_label = Gtk.Label(label="Oturum açılışında uygula", xalign=0)
+        self.boot_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.boot_switch.connect("notify::active", self._on_boot)
+        boot_row.pack_start(boot_label, True, True, 0)
+        boot_row.pack_end(self.boot_switch, False, False, 0)
+        box.pack_start(boot_row, False, False, 0)
+
+        row = Gtk.Box(spacing=6)
+        self.install_btn = Gtk.Button()
+        self.install_btn.connect("clicked", self._on_install)
+        self.restart_btn = Gtk.Button(label="Cinnamon'u yenile")
+        self.restart_btn.set_tooltip_text(
+            "Kabuğu yeniden başlatır; pencereleriniz kapanmaz.")
+        self.restart_btn.connect("clicked", self._on_restart)
+        row.pack_start(self.install_btn, True, True, 0)
+        row.pack_start(self.restart_btn, True, True, 0)
+        box.pack_start(row, False, False, 0)
+
+        hk_row = Gtk.Box(spacing=8)
+        hk_label = Gtk.Label(label="Aç/kapat kısayolu", xalign=0)
+        self.hotkey_btn = Gtk.Button()
+        self.hotkey_btn.connect("clicked", self._on_hotkey)
+        hk_row.pack_start(hk_label, True, True, 0)
+        hk_row.pack_end(self.hotkey_btn, False, False, 0)
+        box.pack_start(hk_row, False, False, 0)
+
+        bottom = Gtk.Box(spacing=8)
+        reset = Gtk.Button(label="Varsayılanlara dön")
+        reset.connect("clicked", self._on_reset)
+        bottom.pack_start(reset, False, False, 0)
+        self.msg = Gtk.Label(xalign=1, wrap=True)
+        self.msg.get_style_context().add_class("ic-hint")
+        bottom.pack_end(self.msg, True, True, 0)
+        box.pack_start(bottom, False, False, 0)
+
+        self._loading = False
+        self.refresh()
+        self.connect("key-press-event", self._on_key)
+
+    # ---------------- kurulum yardimcilari ----------------
+    def _slider(self, box, title, lo, hi, step, value, marks, hint):
+        head = Gtk.Box(spacing=8)
+        label = Gtk.Label(label=title, xalign=0)
+        value_label = Gtk.Label(label=f"{value:.2f}", xalign=1)
+        value_label.get_style_context().add_class("ic-value")
+        head.pack_start(label, True, True, 0)
+        head.pack_end(value_label, False, False, 0)
+        box.pack_start(head, False, False, 0)
+
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+        scale.set_value(value)
+        scale.set_draw_value(False)
+        for m in marks:
+            scale.add_mark(m, Gtk.PositionType.BOTTOM, f"{m:g}")
+        scale.connect("value-changed", self._on_scale, value_label)
+        box.pack_start(scale, False, False, 0)
+
+        tip = Gtk.Label(label=hint, xalign=0, wrap=True)
+        tip.get_style_context().add_class("ic-hint")
+        box.pack_start(tip, False, False, 0)
+        return scale
+
+    # ---------------- olaylar ----------------
+    def _on_key(self, _w, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def _on_scale(self, scale, value_label):
+        value_label.set_text(f"{scale.get_value():.2f}")
+        self._on_change()
+
+    def _on_preset(self, _btn, sat, guard):
+        self._loading = True
+        self.switch.set_active(True)
+        self.sat.set_value(sat)
+        self.guard.set_value(guard)
+        self._loading = False
+        self._on_change()
+
+    def _on_reset(self, _btn):
+        d = config.DEFAULTS
+        self._loading = True
+        self.switch.set_active(d["enabled"])
+        self.sat.set_value(d["saturation"])
+        self.guard.set_value(d["guard"])
+        self._loading = False
+        config.save({"hotkey": d["hotkey"]})
+        self._commit()
+        self._note("Varsayılanlara dönüldü.")
+
+    def _on_change(self, *_a):
+        if self._loading:
+            return
+        if self._pending:
+            GLib.source_remove(self._pending)
+        self._pending = GLib.timeout_add(60, self._commit)
+
+    def _commit(self):
+        self._pending = 0
+        saved = config.save({"enabled": self.switch.get_active(),
+                             "saturation": self.sat.get_value(),
+                             "guard": self.guard.get_value()})
+        try:
+            session.apply(saved)
+            self.refresh()
+        except session.SessionError as exc:
+            self._note(str(exc), "ic-error")
+        return False
+
+    def _on_hotkey(self, _btn):
+        dialog = HotkeyDialog(self)
+        response = dialog.run()
+        accel = dialog.accel
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK or accel is None:
+            return
+        config.save({"hotkey": accel})
+        self.refresh()
+        if not config.extension_installed():
+            self._note("Kısayol kaydedildi; kalıcı kurulumdan sonra çalışır.", "ic-warn")
+        else:
+            self._note("Kısayol güncellendi.", "ic-ok")
+
+    def _on_boot(self, *_a):
+        if self._loading:
+            return
+        want = self.boot_switch.get_active()
+        if extension.set_enabled(want):
+            self._note("Açılışta uygulanacak." if want else "Açılışta uygulanmayacak.", "ic-ok")
+        GLib.timeout_add(400, self.refresh)
+
+    def _on_install(self, _btn):
+        installed = paths.install_source() == "kullanici"
+        if installed and not self._confirm(
+                "Kalıcı kurulum kaldırılsın mı?",
+                "Efekt sökülür, eklenti ve menü girdisi kaldırılır. "
+                "Ayar dosyası ve depo dizini korunur."):
+            return
+        script = "uninstall.sh" if installed else "install.sh"
+        proc = subprocess.run(["bash", str(ROOT / script)], capture_output=True, text=True)
+        lines = (proc.stdout + proc.stderr).strip().splitlines()
+        if proc.returncode != 0:
+            self._note(lines[-1] if lines else "islem basarisiz", "ic-error")
+        else:
+            self._note("Kalıcı kurulum kaldırıldı." if installed else "Kalıcı kurulum tamam.",
+                       "ic-ok")
+        GLib.timeout_add(1200, self.refresh)
+
+    def _on_restart(self, _btn):
+        if not self._confirm("Cinnamon yenilensin mi?",
+                             "Masaüstü kabuğu yeniden başlar. Açık pencereleriniz kapanmaz."):
+            return
+        try:
+            session.restart_cinnamon()
+            self._note("Cinnamon yenileniyor…", "ic-ok")
+            GLib.timeout_add(4000, self.refresh)
+        except session.SessionError as exc:
+            self._note(str(exc), "ic-error")
+
+    def _confirm(self, text, secondary):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                   message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+        dialog.format_secondary_text(secondary)
+        answer = dialog.run()
+        dialog.destroy()
+        return answer == Gtk.ResponseType.OK
+
+    # ---------------- durum ----------------
+    def _note(self, text, css="ic-hint"):
+        ctx = self.msg.get_style_context()
+        for name in ("ic-hint", "ic-ok", "ic-warn", "ic-error"):
+            ctx.remove_class(name)
+        ctx.add_class(css)
+        self.msg.set_text(text)
+
+    def _set_state(self, text, css):
+        ctx = self.state_label.get_style_context()
+        for name in ("ic-ok", "ic-warn", "ic-error"):
+            ctx.remove_class(name)
+        ctx.add_class(css)
+        self.state_label.set_text(text)
+
+    def refresh(self):
+        cfg = config.load()
+        installed = config.extension_installed()
+        try:
+            live = bool(session.state().get("live"))
+            reachable = True
+        except session.SessionError:
+            live, reachable = False, False
+
+        st_ext = extension.status()
+        source = st_ext["source"]
+
+        self._loading = True
+        self.boot_switch.set_active(st_ext["enabled"])
+        self._loading = False
+        self.boot_switch.set_sensitive(source != "yok")
+        self.hotkey_btn.set_label(accel_label(cfg["hotkey"]))
+        self.restart_btn.set_sensitive(reachable)
+
+        if source == "kullanici":
+            self.install_btn.set_label("Kalıcı kurulumu kaldır")
+            self.install_btn.show()
+        elif source == "yok":
+            self.install_btn.set_label("Kalıcı kur")
+            self.install_btn.set_sensitive(paths.running_from_checkout())
+            self.install_btn.show()
+        else:
+            self.install_btn.hide()
+
+        efekt = "takılı" if live else "takılı değil"
+        if source == "paket":
+            self._set_state("Kalıcı: apt paketi ile kurulu.", "ic-ok")
+            self.detail_label.set_text(
+                f"{st_ext['path']} · efekt {efekt} · kısayol {accel_label(cfg['hotkey'])} · "
+                "kaldırmak için: sudo apt remove intel-color-for-mint")
+        elif source == "kullanici":
+            self._set_state("Kalıcı: kullanıcı kurulumu.", "ic-ok")
+            self.detail_label.set_text(
+                f"{st_ext['path']} · efekt {efekt} · kısayol {accel_label(cfg['hotkey'])} · "
+                "komut: intel-color")
+        else:
+            self._set_state("Geçici: yeniden başlatınca kaybolur.", "ic-warn")
+            self.detail_label.set_text(
+                f"Ayar şimdi uygulanıyor (efekt {efekt}), ama oturum kapanınca gider. "
+                "Kısayol ve menü girdisi de kalıcı kurulumla gelir.")
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.yexsea.IntelColor")
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        win = self.get_active_window() or Window(self)
+        win.show_all()
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

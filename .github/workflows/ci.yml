@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python sozdizimi
+        run: |
+          python3 -m compileall -q lib bin tests
+          python3 -c "import ast,sys; [ast.parse(open(f).read()) for f in ['bin/intel-color','bin/intel-color-gui']]"
+
+      - name: Testler
+        run: |
+          python3 tests/test_grade.py
+          python3 tests/test_config.py
+
+      - name: Kabuk betikleri
+        run: |
+          for f in install.sh uninstall.sh tools/*.sh; do bash -n "$f"; done
+
+      - name: Eklenti JS sozdizimi
+        run: node --check "intel-color@yexsea/extension.js"
+
+      - name: Paketi kur ve icerigi dogrula
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev fakeroot
+          ./tools/build-deb.sh
+          dpkg-deb --contents dist/*.deb | grep -q 'usr/bin/intel-color$'
+          dpkg-deb --contents dist/*.deb | grep -q 'shaders/vibrance.glsl$'

@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Intel Color for Mint — komut satiri arayuzu."""
+from __future__ import annotations
+
+import math
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+for _candidate in (ROOT / "lib",                              # depo agaci
+                   ROOT / "lib" / "intel-color-for-mint",    # <prefix>/lib/...
+                   pathlib.Path("/usr/lib/intel-color-for-mint")):
+    if (_candidate / "intelcolor").is_dir():
+        sys.path.insert(0, str(_candidate))
+        break
+
+from intelcolor import config, extension, paths, session  # noqa: E402
+
+PRESETS = {
+    "kapali":   (1.0, 1.0),
+    "hafif":    (1.5, 1.0),
+    "canli":    (2.2, 1.0),
+    "patlak":   (2.8, 1.0),
+    "tavan":    (4.0, 1.0),
+    "duz":      (2.0, 0.0),   # koruma yok: Windows'taki duz matris davranisi
+}
+
+USAGE = """Intel Color for Mint — ekran doygunlugu
+
+Kullanim:
+  intel-color                     mevcut durumu yazar
+  intel-color on | off | toggle   efekti ac / kapat
+  intel-color set <doygunluk> [koruma]
+                                  ornek: intel-color set 2.8 1
+  intel-color up [adim] | down [adim]      varsayilan adim 0.1
+  intel-color preset <ad>         {presets}
+  intel-color hotkey <kisayol>    ornek: intel-color hotkey "<Super>g"
+  intel-color gui                 arayuzu acar
+  intel-color install | remove    kalici kurulum (oturum acilisinda calisir) / kaldirma
+
+Degerler: doygunluk 1.0-5.0 (1.0 = kapali), koruma 0-1
+  koruma 1 -> zaten doygun icerige (video, fotograf) neredeyse dokunmaz
+  koruma 0 -> her piksele ayni oranda uygular
+""".format(presets=", ".join(PRESETS))
+
+
+def show() -> int:
+    cfg = config.load()
+    try:
+        st = session.state()
+    except session.SessionError as exc:
+        st = {}
+        print(f"uyari: {exc}", file=sys.stderr)
+    durum = "ACIK" if cfg["enabled"] and cfg["saturation"] > 1.0005 else "KAPALI"
+    print(f"durum       : {durum}")
+    print(f"doygunluk   : {cfg['saturation']:.2f}")
+    print(f"video korumasi: {cfg['guard']:.2f}")
+    print(f"kisayol     : {cfg['hotkey'] or 'yok'}")
+    if st:
+        canli = "efekt takili" if st.get("live") else "efekt takili degil"
+        print(f"oturum      : {canli}")
+    st_ext = extension.status()
+    etiket = {"paket": "apt paketi", "kullanici": "kullanici kurulumu", "yok": "kurulu degil"}
+    print(f"kurulum     : {etiket[st_ext['source']]}"
+          + (f" ({st_ext['path']})" if st_ext["path"] else ""))
+    if st_ext["source"] == "yok":
+        print("              -> kalici degil, yeniden baslatinca gider: intel-color install")
+    else:
+        print(f"acilista    : {'uygulanir' if st_ext['enabled'] else 'uygulanmaz'}"
+              + ("" if st_ext["enabled"] else "  -> intel-color install"))
+    print(f"ayar dosyasi: {config.config_path()}")
+    return 0
+
+
+def push(cfg: dict) -> int:
+    saved = config.save(cfg)
+    try:
+        session.apply(saved)
+    except session.SessionError as exc:
+        print(f"ayar kaydedildi ama uygulanamadi: {exc}", file=sys.stderr)
+        return 1
+    print(f"doygunluk {saved['saturation']:.2f}  koruma {saved['guard']:.2f}  "
+          f"{'acik' if saved['enabled'] else 'kapali'}")
+    return 0
+
+
+def script(name: str) -> int:
+    path = ROOT / name
+    if not path.exists():
+        print(f"{path} bulunamadi", file=sys.stderr)
+        return 1
+    return subprocess.call(["bash", str(path)])
+
+
+def _parse_float(raw: str, name: str) -> float:
+    try:
+        val = float(raw.replace(",", "."))
+    except ValueError:
+        raise ValueError(f"gecersiz {name} degeri: {raw}")
+    if not math.isfinite(val):
+        raise ValueError(f"gecersiz {name} degeri: {raw}")
+    return val
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return show()
+    cmd, args = argv[0], argv[1:]
+
+    if cmd in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    if cmd == "on":
+        return push({"enabled": True})
+    if cmd == "off":
+        return push({"enabled": False})
+    if cmd == "toggle":
+        return push({"enabled": not config.load()["enabled"]})
+    if cmd == "set":
+        if not args:
+            print("kullanim: intel-color set <doygunluk> [koruma]", file=sys.stderr)
+            return 2
+        try:
+            new = {"enabled": True, "saturation": _parse_float(args[0], "doygunluk")}
+            if len(args) > 1:
+                new["guard"] = _parse_float(args[1], "koruma")
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        return push(new)
+    if cmd in ("up", "down"):
+        try:
+            step = _parse_float(args[0], "adim") if args else 0.1
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        cur = config.load()["saturation"]
+        return push({"enabled": True, "saturation": cur + (step if cmd == "up" else -step)})
+    if cmd == "preset":
+        if not args or args[0] not in PRESETS:
+            print("hazir ayarlar: " + ", ".join(PRESETS), file=sys.stderr)
+            return 2
+        sat, guard = PRESETS[args[0]]
+        return push({"enabled": sat > 1.0005, "saturation": sat, "guard": guard})
+    if cmd == "hotkey":
+        if not args:
+            print(f"mevcut kisayol: {config.load()['hotkey'] or 'yok'}")
+            return 0
+        raw = "" if args[0].lower() in ("", "yok", "none", "off") else args[0]
+        saved = config.save({"hotkey": raw})
+        if saved["hotkey"]:
+            print(f"kisayol: {saved['hotkey']}  (eklenti kuruluysa aninda gecerli olur)")
+        else:
+            print("kisayol kaldirildi")
+        return 0
+    if cmd == "gui":
+        return subprocess.call([str(ROOT / "bin" / "intel-color-gui")])
+    if cmd == "install":
+        if paths.install_source() == "yok":
+            if not paths.running_from_checkout():
+                print("eklenti bulunamadi; apt paketini kurun ya da depodan install.sh calistirin",
+                      file=sys.stderr)
+                return 1
+            return script("install.sh")
+        extension.set_enabled(True)
+        print("eklenti etkin: oturum acilisinda uygulanir")
+        return 0
+    if cmd in ("remove", "uninstall"):
+        if paths.install_source() == "kullanici" and paths.running_from_checkout():
+            return script("uninstall.sh")
+        extension.set_enabled(False)
+        try:
+            session.apply({**config.load(), "enabled": False})
+        except session.SessionError:
+            pass
+        print("eklenti devre disi (apt paketi kuruluysa dosyalari apt yonetir)")
+        return 0
+
+    print(f"bilinmeyen komut: {cmd}\n\n{USAGE}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

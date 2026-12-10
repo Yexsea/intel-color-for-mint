@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Intel Color
+GenericName=Ekran doygunlugu
+Comment=Masaustu geneli renk doygunlugu ayari
+Exec=@EXEC@
+Icon=intel-color
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+Keywords=renk;doygunluk;vibrance;saturation;color;
+StartupNotify=true
